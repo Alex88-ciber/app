@@ -1,0 +1,510 @@
+name: Compilar APK
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Clave de firma
+        run: |
+          if [ ! -f casa.jks ]; then
+            keytool -genkeypair -keystore casa.jks -storetype PKCS12 -storepass casaapp2026 -keypass casaapp2026 -alias casa -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Casa"
+            git config user.name "ci"
+            git config user.email "ci@users.noreply.github.com"
+            git add casa.jks
+            git commit -m "Clave de firma"
+            git push
+          fi
+      - name: Crear proyecto
+        run: |
+          mkdir -p app/src/main/java/com/casa/app
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "CasaApp"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.casa.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.casa.app"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              signingConfigs {
+                  create("casa") {
+                      storeFile = file("../casa.jks")
+                      storePassword = "casaapp2026"
+                      keyAlias = "casa"
+                      keyPassword = "casaapp2026"
+                  }
+              }
+              buildTypes {
+                  getByName("debug") { signingConfig = signingConfigs.getByName("casa") }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <application android:label="Casa" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/casa/app/MainActivity.kt <<'EOF'
+          package com.casa.app
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.wifi.WifiManager
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.text.Spannable
+          import android.text.SpannableString
+          import android.text.style.RelativeSizeSpan
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.net.URL
+          import java.security.MessageDigest
+          import java.util.TreeMap
+          import java.util.concurrent.Executors
+          import javax.crypto.Mac
+          import javax.crypto.spec.SecretKeySpec
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              private lateinit var root: LinearLayout
+              private val prefs by lazy { getSharedPreferences("casa", MODE_PRIVATE) }
+              private val hist = JSONArray()
+              private var log = ""
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = Color.WHITE
+                  window.navigationBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                  root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(20), dp(24), dp(20), dp(24))
+                  val sv = ScrollView(this)
+                  sv.isFillViewport = true
+                  sv.setBackgroundColor(Color.WHITE)
+                  sv.addView(root)
+                  setContentView(sv)
+                  home()
+              }
+
+              private fun title(t: String) = TextView(this).apply {
+                  text = t; textSize = 32f; typeface = Typeface.DEFAULT_BOLD
+                  setTextColor(Color.BLACK); setPadding(dp(4), dp(8), 0, dp(20))
+              }
+
+              private fun txt(t: String) = TextView(this).apply {
+                  text = t; textSize = 16f; setTextColor(Color.parseColor("#333333")); setPadding(dp(4), dp(8), dp(4), dp(8))
+              }
+
+              private fun btn(t: String, f: () -> Unit) = Button(this).apply {
+                  text = t; isAllCaps = false; setOnClickListener { f() }
+              }
+
+              private fun screen(t: String) {
+                  root.removeAllViews()
+                  root.addView(btn("← Atrás") { home() })
+                  root.addView(title(t))
+              }
+
+              private fun tile(icon: String, label: String, color: String, f: () -> Unit): View {
+                  val bg = GradientDrawable()
+                  bg.cornerRadius = dp(24).toFloat()
+                  bg.setColor(Color.parseColor(color))
+                  val s = SpannableString(icon + "\n" + label)
+                  s.setSpan(RelativeSizeSpan(2.2f), 0, icon.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  val v = TextView(this)
+                  v.text = s
+                  v.textSize = 15f
+                  v.gravity = Gravity.CENTER
+                  v.setTextColor(Color.parseColor("#222222"))
+                  v.background = bg
+                  val lp = LinearLayout.LayoutParams(0, dp(130), 1f)
+                  lp.setMargins(dp(8), dp(8), dp(8), dp(8))
+                  v.layoutParams = lp
+                  v.setOnClickListener { f() }
+                  return v
+              }
+
+              private fun row(a: View, b: View) {
+                  val r = LinearLayout(this)
+                  r.addView(a)
+                  r.addView(b)
+                  root.addView(r)
+              }
+
+              private fun home() {
+                  root.removeAllViews()
+                  root.addView(title("Casa"))
+                  row(tile("📡", "Dispositivos", "#E3F2FD") { devices() }, tile("📶", "Wifi", "#E8F5E9") { wifi() })
+                  row(tile("💡", "Luces", "#FFF8E1") { lights() }, tile("✨", "Asistente", "#F3E5F5") { chat() })
+                  row(tile("🛒", "Compra", "#FFEBEE") { listScreen("Compra", "compra") }, tile("✅", "Tareas", "#E0F7FA") { listScreen("Tareas", "tareas") })
+                  row(tile("⚙️", "Ajustes", "#F2F2F7") { settings() }, View(this).apply { layoutParams = LinearLayout.LayoutParams(0, dp(130), 1f) })
+              }
+
+              @Suppress("DEPRECATION")
+              private fun myIp(): Int = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).connectionInfo.ipAddress
+
+              @Suppress("DEPRECATION")
+              private fun gwIp(): Int = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).dhcpInfo.gateway
+
+              private fun ipStr(i: Int) = "${i and 255}.${(i shr 8) and 255}.${(i shr 16) and 255}.${(i shr 24) and 255}"
+
+              private fun wifi() {
+                  screen("Wifi")
+                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                  root.addView(txt(if (wm.isWifiEnabled) "Wifi activado" else "Wifi desactivado"))
+                  root.addView(txt("Tu IP: " + ipStr(myIp())))
+                  root.addView(txt("Router: " + ipStr(gwIp())))
+                  root.addView(btn("Abrir panel de wifi") {
+                      startActivity(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
+                  })
+                  root.addView(txt("Desde Android 10 las apps no pueden encender o apagar el wifi directamente; el panel lo hace en un toque."))
+              }
+
+              private fun probe(h: String, p: Int): Int {
+                  return try {
+                      Socket().use { it.connect(InetSocketAddress(h, p), 250) }
+                      1
+                  } catch (e: java.net.ConnectException) {
+                      if ((e.message ?: "").contains("refused")) 0 else -1
+                  } catch (e: Exception) {
+                      -1
+                  }
+              }
+
+              private fun devices() {
+                  screen("Dispositivos")
+                  val ip = myIp()
+                  if (ip == 0) { root.addView(txt("No estás conectado a ninguna red wifi.")); return }
+                  val me = ipStr(ip)
+                  val gw = ipStr(gwIp())
+                  val base = "${ip and 255}.${(ip shr 8) and 255}.${(ip shr 16) and 255}."
+                  val status = txt("Escaneando…")
+                  root.addView(status)
+                  val list = LinearLayout(this)
+                  list.orientation = LinearLayout.VERTICAL
+                  root.addView(list)
+                  val ports = listOf(80 to "web", 443 to "web seguro", 22 to "SSH", 53 to "DNS", 554 to "cámara", 8009 to "Chromecast", 8080 to "web")
+                  val found = TreeMap<Int, String>()
+                  var done = 0
+                  val pool = Executors.newFixedThreadPool(64)
+                  for (i in 1..254) {
+                      pool.execute {
+                          var line = ""
+                          try {
+                              val h = base + i
+                              val t0 = System.currentTimeMillis()
+                              val a = InetAddress.getByName(h)
+                              var alive = a.isReachable(400)
+                              val ms = System.currentTimeMillis() - t0
+                              val abiertos = ArrayList<String>()
+                              for (pp in ports) {
+                                  val r = probe(h, pp.first)
+                                  if (r >= 0) alive = true
+                                  if (r == 1 && !abiertos.contains(pp.second)) abiertos.add(pp.second)
+                              }
+                              if (alive) {
+                                  val name = a.canonicalHostName
+                                  line = h
+                                  if (h == me) line += "  (este móvil)"
+                                  if (h == gw) line += "  (router)"
+                                  if (name != a.hostAddress) line += "\n" + name
+                                  if (abiertos.isNotEmpty()) line += "\nAbierto: " + abiertos.joinToString(", ")
+                                  line += "\nRespuesta: " + ms + " ms"
+                              }
+                          } catch (e: Exception) { }
+                          runOnUiThread {
+                              done++
+                              if (line.isNotEmpty()) {
+                                  found[i] = line
+                                  list.removeAllViews()
+                                  for (v in found.values) list.addView(txt(v))
+                              }
+                              status.text = if (done >= 254) "Listo: " + found.size + " dispositivos" else "Escaneando… " + found.size + " encontrados"
+                          }
+                      }
+                  }
+                  pool.shutdown()
+              }
+
+              private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+
+              private fun tcall(method: String, path: String, body: String = "", token: String = ""): JSONObject {
+                  val id = prefs.getString("tid", "") ?: ""
+                  val sec = prefs.getString("tsec", "") ?: ""
+                  var host = prefs.getString("thost", "") ?: ""
+                  if (host.isEmpty()) host = "https://openapi.tuyaeu.com"
+                  val t = System.currentTimeMillis().toString()
+                  val sha = hex(MessageDigest.getInstance("SHA-256").digest(body.toByteArray()))
+                  val toSign = method + "\n" + sha + "\n\n" + path
+                  val mac = Mac.getInstance("HmacSHA256")
+                  mac.init(SecretKeySpec(sec.toByteArray(), "HmacSHA256"))
+                  val sign = hex(mac.doFinal((id + token + t + toSign).toByteArray())).uppercase()
+                  val c = URL(host + path).openConnection() as HttpURLConnection
+                  c.requestMethod = method
+                  c.setRequestProperty("client_id", id)
+                  c.setRequestProperty("sign", sign)
+                  c.setRequestProperty("t", t)
+                  c.setRequestProperty("sign_method", "HMAC-SHA256")
+                  if (token.isNotEmpty()) c.setRequestProperty("access_token", token)
+                  if (body.isNotEmpty()) {
+                      c.setRequestProperty("Content-Type", "application/json")
+                      c.doOutput = true
+                      c.outputStream.use { it.write(body.toByteArray()) }
+                  }
+                  val s = (if (c.responseCode in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
+                  val j = JSONObject(s)
+                  if (!j.optBoolean("success")) throw Exception(j.optString("msg", "error de Tuya"))
+                  return j
+              }
+
+              private fun ttoken(): String = tcall("GET", "/v1.0/token?grant_type=1").getJSONObject("result").getString("access_token")
+
+              private fun tdevices(tk: String): List<JSONObject> {
+                  val arr = tcall("GET", "/v1.0/iot-01/associated-users/devices", "", tk).getJSONObject("result").optJSONArray("devices") ?: JSONArray()
+                  val out = ArrayList<JSONObject>()
+                  for (i in 0 until arr.length()) if (swCode(arr.getJSONObject(i)) != null) out.add(arr.getJSONObject(i))
+                  return out
+              }
+
+              private fun swCode(d: JSONObject): String? {
+                  val st = d.optJSONArray("status") ?: return null
+                  for (c in listOf("switch_led", "switch_1", "switch")) {
+                      for (i in 0 until st.length()) if (st.getJSONObject(i).optString("code") == c) return c
+                  }
+                  return null
+              }
+
+              private fun tcmd(id: String, code: String, on: Boolean) {
+                  tcall("POST", "/v1.0/devices/" + id + "/commands", "{\"commands\":[{\"code\":\"" + code + "\",\"value\":" + on + "}]}", ttoken())
+              }
+
+              private fun lights() {
+                  screen("Luces")
+                  if ((prefs.getString("tid", "") ?: "").isEmpty()) {
+                      root.addView(txt("Primero añade tus datos de Tuya en Ajustes."))
+                      return
+                  }
+                  val status = txt("Buscando luces…")
+                  root.addView(status)
+                  thread {
+                      try {
+                          val tk = ttoken()
+                          val ds = tdevices(tk)
+                          runOnUiThread {
+                              status.text = if (ds.isEmpty()) "No hay luces ni enchufes en tu cuenta." else ds.size.toString() + " encontrados"
+                              for (d in ds) {
+                                  val code = swCode(d) ?: continue
+                                  val st = d.getJSONArray("status")
+                                  var on = false
+                                  for (i in 0 until st.length()) if (st.getJSONObject(i).optString("code") == code) on = st.getJSONObject(i).optBoolean("value")
+                                  val sw = Switch(this)
+                                  sw.text = d.optString("name", "Luz") + (if (d.optBoolean("online", true)) "" else "  (sin conexión)")
+                                  sw.textSize = 18f
+                                  sw.isChecked = on
+                                  sw.setPadding(dp(4), dp(14), dp(4), dp(14))
+                                  sw.setOnCheckedChangeListener { _, v ->
+                                      thread {
+                                          try { tcmd(d.getString("id"), code, v) } catch (e: Exception) { runOnUiThread { status.text = "Error: " + e.message } }
+                                      }
+                                  }
+                                  root.addView(sw)
+                              }
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread { status.text = "Error: " + e.message }
+                      }
+                  }
+              }
+
+              private fun lightsAll(on: Boolean): String {
+                  var n = 0
+                  val tk = ttoken()
+                  for (d in tdevices(tk)) {
+                      tcmd(d.getString("id"), swCode(d)!!, on)
+                      n++
+                  }
+                  return if (on) "Hecho: " + n + " encendidas." else "Hecho: " + n + " apagadas."
+              }
+
+              private fun chat() {
+                  screen("Asistente")
+                  val key = prefs.getString("key", "") ?: ""
+                  if (key.isEmpty()) { root.addView(txt("Añade tu clave de la API en Ajustes.")); return }
+                  root.addView(txt("Prueba: apaga las luces"))
+                  val out = txt(log)
+                  val inp = EditText(this)
+                  inp.hint = "Escribe aquí"
+                  root.addView(inp)
+                  root.addView(btn("Enviar") {
+                      val q = inp.text.toString().trim()
+                      if (q.isNotEmpty()) {
+                          inp.setText("")
+                          log = "Tú: " + q + "\n\n" + log
+                          out.text = log
+                          thread {
+                              val l = q.lowercase()
+                              val r = try {
+                                  if ((l.contains("luz") || l.contains("luces")) && (l.contains("apag") || l.contains("encie") || l.contains("enciend"))) {
+                                      lightsAll(!l.contains("apag"))
+                                  } else {
+                                      ask(key, q)
+                                  }
+                              } catch (e: Exception) { "Error: " + e.message }
+                              runOnUiThread { log = "Asistente: " + r + "\n\n" + log; out.text = log }
+                          }
+                      }
+                  })
+                  root.addView(out)
+              }
+
+              private fun ask(key: String, q: String): String {
+                  hist.put(JSONObject().put("role", "user").put("content", q))
+                  try {
+                      val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.doOutput = true
+                      c.setRequestProperty("x-api-key", key)
+                      c.setRequestProperty("anthropic-version", "2023-06-01")
+                      c.setRequestProperty("content-type", "application/json")
+                      val body = JSONObject()
+                          .put("model", "claude-haiku-5-5")
+                          .put("max_tokens", 600)
+                          .put("system", "Eres un asistente doméstico. Responde en español, breve y claro.")
+                          .put("messages", hist)
+                      c.outputStream.use { it.write(body.toString().toByteArray()) }
+                      val code = c.responseCode
+                      if (code !in 200..299) throw Exception("Error " + code)
+                      val resp = c.inputStream.bufferedReader().readText()
+                      val text = JSONObject(resp).getJSONArray("content").getJSONObject(0).getString("text")
+                      hist.put(JSONObject().put("role", "assistant").put("content", text))
+                      return text
+                  } catch (e: Exception) {
+                      hist.remove(hist.length() - 1)
+                      throw e
+                  }
+              }
+
+              private fun listScreen(name: String, key: String) {
+                  screen(name)
+                  val items = (prefs.getString(key, "") ?: "").split("\n").filter { it.isNotEmpty() }.toMutableList()
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val inp = EditText(this)
+                  inp.hint = "Añadir…"
+                  fun save() { prefs.edit().putString(key, items.joinToString("\n")).apply() }
+                  fun draw() {
+                      box.removeAllViews()
+                      for (s in items) {
+                          val v = txt("•  " + s)
+                          v.textSize = 18f
+                          v.setOnClickListener { items.remove(s); save(); draw() }
+                          box.addView(v)
+                      }
+                  }
+                  root.addView(inp)
+                  root.addView(btn("Añadir") {
+                      val s = inp.text.toString().trim().replace("\n", " ")
+                      if (s.isNotEmpty()) { items.add(s); inp.setText(""); save(); draw() }
+                  })
+                  root.addView(txt("Toca un elemento para borrarlo."))
+                  root.addView(box)
+                  draw()
+              }
+
+              private fun settings() {
+                  screen("Ajustes")
+                  val fs = ArrayList<Pair<String, EditText>>()
+                  val campos = listOf(
+                      Triple("Clave API de Anthropic", "key", ""),
+                      Triple("Tuya Access ID", "tid", ""),
+                      Triple("Tuya Access Secret", "tsec", ""),
+                      Triple("Tuya servidor", "thost", "https://openapi.tuyaeu.com")
+                  )
+                  for (c in campos) {
+                      root.addView(txt(c.first))
+                      val e = EditText(this)
+                      e.setSingleLine(true)
+                      e.setText(prefs.getString(c.second, c.third))
+                      if (c.second != "thost") e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      root.addView(e)
+                      fs.add(Pair(c.second, e))
+                  }
+                  root.addView(btn("Guardar") {
+                      val ed = prefs.edit()
+                      for (p in fs) ed.putString(p.first, p.second.text.toString().trim())
+                      ed.apply()
+                      home()
+                  })
+              }
+          }
+          EOF
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CasaApp-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
